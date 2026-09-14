@@ -174,6 +174,9 @@ struct comm comms[RC_LAST + 1] =
   { "readbuf",		ARGS_0123,			{NULL} },
   { "readreg",          ARGS_0|ARGS_ORMORE,		{NULL} },
   { "redisplay",	NEED_DISPLAY|ARGS_0,		{NULL} },
+#ifdef ENABLE_REGEX_SEARCH
+  { "regexsearch",	ARGS_01,			{NULL} },
+#endif
   { "register",		ARGS_24,			{NULL} },
   { "remove",		NEED_DISPLAY|ARGS_0,		{NULL} },
   { "removebuf",	ARGS_0,				{NULL} },

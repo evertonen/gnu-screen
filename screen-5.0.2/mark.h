@@ -31,6 +31,9 @@
 #define SCREEN_MARK_H
 
 #include "window.h"
+#ifdef ENABLE_REGEX_SEARCH
+#include <regex.h>
+#endif
 
 struct markdata {
 	Window *md_window;/* pointer to window we are working on */
@@ -50,6 +53,11 @@ struct markdata {
 	int	isdir;		/* current search direction */
 	int	isstartpos;	/* position where isearch was started */
 	int	isstartdir;	/* direction when isearch was started */
+#ifdef ENABLE_REGEX_SEARCH
+	int	isregex;	/* use regex search mode (1) or literal search (0) */
+	regex_t	isregex_buf;	/* compiled regex pattern */
+	int	isregex_valid;	/* is regex_buf valid? */
+#endif
 	struct {              /* bookkeeping for fFtT;, commands */
 		int flag, target, direction;
 	} f_cmd;

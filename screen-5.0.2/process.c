@@ -2531,6 +2531,17 @@ static void DoCommandIgnorecase(struct action *act)
 		OutputMsg(0, "Will %signore case in searches", search_ic ? "" : "not ");
 }
 
+#ifdef ENABLE_REGEX_SEARCH
+static void DoCommandRegexSearch(struct action *act)
+{
+	int msgok = display && !*rc_name;
+
+	(void)ParseSwitch(act, &search_regex);
+	if (msgok)
+		OutputMsg(0, "Will %suse regular expressions in searches", search_regex ? "" : "not ");
+}
+#endif
+
 static void DoCommandEscape(struct action *act)
 {
 	char **args = act->args;
@@ -4928,6 +4939,11 @@ void DoAction(struct action *act)
 	case RC_IGNORECASE:
 		DoCommandIgnorecase(act);
 		break;
+#ifdef ENABLE_REGEX_SEARCH
+	case RC_REGEXSEARCH:
+		DoCommandRegexSearch(act);
+		break;
+#endif
 	case RC_ESCAPE:
 		DoCommandEscape(act);
 		break;
