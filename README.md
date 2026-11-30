@@ -1,8 +1,9 @@
 GNU screen with experimental modifications
 ==========================================
 
-How 5.0.2 vanilla source code was obtained
-------------------------------------------
+Original source code
+---------------------
+### How 5.0.2 was obtained
 ```
 $ ls -A
 .git
@@ -17,6 +18,21 @@ $ ls -A
 $ rm screen-5.0.2.tar.gz
 $ git add screen-5.0.2
 $
+```
+
+### How 5.0.3 was obtained
+```
+$ wget https://ftp.gnu.org/gnu/screen/screen-5.0.3.tar.gz 2>/dev/null
+$ sha256sum screen-5.0.3.tar.gz
+941c98ffecdca4bff4bbd1cd6f08fbd18967353affc46521040a999dafbd39a2  screen-5.0.3.tar.gz
+$ tar -xf screen-5.0.3.tar.gz
+$ rm screen-5.0.3.tar.gz
+$ git add screen-5.0.3
+$
+```
+And after committing it:
+```
+git clean -fdx screen-5.0.3
 ```
 
 
