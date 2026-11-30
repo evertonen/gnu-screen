@@ -432,6 +432,10 @@ void MarkRoutine(void)
 	markdata->left_mar = 0;
 	markdata->right_mar = fore->w_width - 1;
 	markdata->hist_offset = fore->w_histheight;
+#ifdef ENABLE_REGEX_SEARCH
+	markdata->isregex = search_regex;
+	markdata->isregex_valid = 0;
+#endif
 	x = fore->w_x;
 	y = D2W(fore->w_y);
 	if (x >= fore->w_width)
@@ -800,6 +804,17 @@ static void MarkProcess(char **inbufp, size_t *inlenp)
 			Search(-1);
 			in_mark = 0;
 			break;
+#ifdef ENABLE_REGEX_SEARCH
+		case 'R':
+			/* Toggle regex search mode */
+			markdata->isregex = !markdata->isregex;
+			if (markdata->isregex_valid) {
+				regfree(&markdata->isregex_buf);
+				markdata->isregex_valid = 0;
+			}
+			LMsg(0, "Regex search %s", markdata->isregex ? "ON" : "OFF");
+			break;
+#endif
 		case 'n':
 			Search(0);
 			break;
@@ -1132,6 +1147,13 @@ static void MarkAbort(void)
 	} else {
 		rem(markdata->x1, markdata->y1, markdata->cx, markdata->cy, redisp, NULL, yend);
 	}
+#ifdef ENABLE_REGEX_SEARCH
+	/* Clean up compiled regex pattern */
+	if (markdata->isregex_valid) {
+		regfree(&markdata->isregex_buf);
+		markdata->isregex_valid = 0;
+	}
+#endif
 	ExitOverlayPage();
 	WindowChanged(fore, WINESC_COPY_MODE);
 }

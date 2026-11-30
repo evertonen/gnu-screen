@@ -31,6 +31,9 @@ dnl -
 AH_TEMPLATE([ENABLE_TELNET], [Enable built-in telnet client])
 
 dnl -
+AH_TEMPLATE([ENABLE_REGEX_SEARCH], [Enable regular expression search support])
+
+dnl -
 AH_TEMPLATE([SOCKET_DIR], [Path to socket directory])
 
 dnl -
@@ -85,6 +88,7 @@ AC_SEARCH_LIBS([socket], [network], [], [
 	AC_MSG_ERROR([unable to find socket() function])
 ])
 
+
 dnl
 AC_CHECK_HEADERS(langinfo.h)
 
@@ -107,6 +111,10 @@ AC_ARG_ENABLE(telnet, AS_HELP_STRING([--enable-telnet],
 	      [enable telnet support (default: disabled)]),
 	      [enable_telnet=$enableval],
 	      [enable_telnet=no])
+AC_ARG_ENABLE(regex-search, AS_HELP_STRING([--enable-regex-search],
+	      [enable regex search support (default: enabled)]),
+	      [enable_regex_search=$enableval],
+	      [enable_regex_search=yes])
 AC_ARG_ENABLE(socket-dir, AS_HELP_STRING([--enable-socket-dir],
 	      [enable global socket directory (default: disabled)]),
 	      [enable_socket_dir=$enableval],
@@ -179,6 +187,14 @@ AS_IF([test "x$enable_telnet" = "xyes"], [
 	AC_DEFINE(ENABLE_TELNET)
 ])
 
+dnl -- enable_regex_search
+
+AS_IF([test "x$enable_regex_search" = "xyes"], [
+	AC_CHECK_HEADERS(regex.h, [], [AC_MSG_ERROR([unable to find regex.h header])])
+	AC_CHECK_FUNCS([regcomp regexec regfree], [], [AC_MSG_ERROR([unable to find regcomp/regexec/regfree functions])])
+	AC_DEFINE(ENABLE_REGEX_SEARCH)
+])
+
 dnl -- enable_socket_dir
 
 AS_IF([test "x$enable_socket_dir" != "xno"], [
@@ -218,6 +234,7 @@ echo "Configuration:"
 echo ""
 echo " PAM support: .............................. $enable_pam"
 echo " telnet support: ........................... $enable_telnet"
+echo " regex search support: ..................... $enable_regex_search"
 echo " utmp support: ............................. $enable_utmp"
 echo " global socket directory: .................. $enable_socket_dir"
 echo ""

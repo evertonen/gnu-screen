@@ -1571,6 +1571,10 @@ Load a register from paste buffer or file.
 Redisplay the current window.
 @xref{Redisplay}.
 
+@item regexsearch [on|off]
+Use regular expressions in copy mode searches by default.
+@xref{Searching}.
+
 @item register [-e @var{encoding}] @var{key} @var{string}
 Store a string to a register.
 @xref{Registers}.
@@ -4281,10 +4285,29 @@ will copy lines 11 to 15 into the paste buffer.
 @noindent
 @kbd{C-r} @code{emacs} style reverse i-search.
 
+@noindent
+@kbd{R} Toggle regular expression search. When enabled, the
+@code{vi}-like @kbd{/} and @kbd{?} searches interpret the pattern as
+a POSIX extended regular expression instead of a literal string. See
+also the @code{regexsearch} command below, which controls whether
+this is enabled by default when entering copy mode.
+
 @deffn Command ignorecase [on|off]
 (none)@*
 Tell screen to ignore the case of characters in searches. Default is
 @code{off}. Without any options, the state of @code{ignorecase}
+is toggled.
+This setting also applies to regular expression searches
+in copy mode (see @kbd{R} above).
+@end deffn
+
+@deffn Command regexsearch [on|off]
+(none)@*
+Tell screen whether copy mode searches should be interpreted as
+POSIX extended regular expressions by default. Default is
+@code{off}, meaning searches are literal strings unless regular
+expression mode is toggled on with the @kbd{R} key in copy mode
+(see above). Without any options, the state of @code{regexsearch}
 is toggled.
 @end deffn
 

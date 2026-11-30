@@ -1591,6 +1591,15 @@ The following search keys are defined:
 \fBn\fP Find next search pattern.
 .IP
 \fBN\fP Find previous search pattern.
+.IP
+\fBR\fP Toggle regular expression search. When enabled, the
+.I Vi
+-like \fB/\fP and \fB?\fP searches interpret the pattern as a POSIX
+extended regular expression instead of a literal string. The
+\fBignorecase\fP setting is honored for regular expression searches
+as well. See also the \fBregexsearch\fP command, which controls
+whether regular expression search is enabled by default when
+entering copy mode.
 
 .PP
 There are however some keys that act differently than in
@@ -2430,7 +2439,9 @@ If no arguments are given, the current settings are displayed.
 .RS 0
 .PP
 Tell screen to ignore the case of characters in searches. Default is
-`off'. Without any options, the state of ignorecase is toggled.
+`off'. Without any options, the state of ignorecase is toggled. This
+also applies to copy mode regular expression searches (see the
+\fBR\fP key in copy mode).
 .RE
 .TP
 .B info
@@ -3062,6 +3073,16 @@ window (using register p, where a copy remains):
 .PP
 Redisplay the current window. Needed to get a full redisplay when in
 partial redraw mode.
+.RE
+.TP
+.BR "regexsearch [ on | off ]"
+.RS 0
+.PP
+Tell screen whether copy mode searches should be interpreted as
+POSIX extended regular expressions by default. Default is `off',
+meaning searches are literal strings unless regular expression mode
+is toggled on with the \fBR\fP key in copy mode. Without any options,
+the state of regexsearch is toggled.
 .RE
 .TP
 .RI "\fBregister\fP " \fR[\fP \fB\-e\fR encoding ] key-string
