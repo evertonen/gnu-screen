@@ -1,6 +1,18 @@
 GNU screen with experimental modifications
 ==========================================
 
+Why?
+Because I have been a daily user of GNU screen for many years,
+and regex search in copy mode is a feature I was missing.
+I also have other ideas for improvements,
+but regex search in copy mode is what I missed the most.
+
+Why hasn't it been submitted to the official project?
+Not yet, because it's experimental,
+I need to use it for a while, implement some tests, etc,
+you can help me with that :)
+
+
 Original source code
 ---------------------
 ### How 5.0.2 was obtained
@@ -44,6 +56,10 @@ Pressing `R` toggles between regex and literal string (original) search modes.
 If `ignorecase` is on, the regex search is case insensitive as well.
 
 `regexsearch on` may be added to the configuration file to be the default search mode.
+
+#### Reason why
+I know it's possible to dump the scrollback history to a file and use a separate program,
+but having the feature built in and available right away is more convenient.
 
 #### TODOs
 - Add tests to be run upon `make check`
