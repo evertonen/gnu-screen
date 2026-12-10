@@ -39,6 +39,9 @@
 #include "mark.h"
 #include "misc.h"
 #include "input.h"
+#ifdef ENABLE_REGEX_SEARCH
+#include "encoding.h"
+#endif
 
 #define INPUTLINE (flayer->l_height - 1)
 
@@ -54,7 +57,9 @@ bool search_regex;
 static int matchword(char *, int, int, int);
 #ifdef ENABLE_REGEX_SEARCH
 struct search_line;
+static size_t cell_text(char *, struct mline *, int, bool);
 static int build_search_line(int, struct search_line *);
+static int cell_at(struct search_line *, int);
 static int regex_match(regex_t *, const char *, int, int);
 static void regex_search(struct markdata *, int);
 #endif
@@ -67,21 +72,48 @@ struct search_line {
 	char	*buf;
 	size_t	 size;	/* allocated size of buf */
 	int	 len;	/* bytes in buf, excluding the terminator */
+	int	*off;	/* offset in buf where each cell's text starts, plus len */
+	size_t	 offsize;	/* allocated entries of off */
+	int	 ncells;
 	int	 sy, ey;
 };
 
 /*
+ * Write the text of cell x of ml to p (when not NULL) and return its length.
+ * UTF-8 windows give UTF-8, combining characters included, the way copy
+ * mode pastes it, so that regcomp() in a UTF-8 locale sees whole characters.
+ * Other encodings keep one byte per cell.
+ */
+static size_t cell_text(char *p, struct mline *ml, int x, bool utf8)
+{
+	uint32_t c = ml->image[x];
+
+	if (!utf8) {
+		if (p)
+			*p = (char)c;
+		return 1;
+	}
+	c |= ml->font[x] << 8;
+	/* the right half of a double width character */
+	if (c == UCS_HIDDEN)
+		return 0;
+	return ToUtf8_comb(p, c);
+}
+
+/*
  * Collect the logical line containing window row y into line->buf, growing
- * it as needed. Every row contributes exactly l_width bytes, so buffer offset
- * o is row line->sy + o / l_width, column o % l_width.
- * Returns 0 on success, or -1 if the buffer could not be grown.
+ * it as needed. Cell i of the line, row line->sy + i / l_width and column
+ * i % l_width, starts at line->buf + line->off[i].
+ * Returns 0 on success, or -1 if the buffers could not be grown.
  */
 static int build_search_line(int y, struct search_line *line)
 {
 	Window *p;
 	char *buf;
+	int *off;
 	size_t need;
-	int cy, x, lasty, width = flayer->l_width;
+	bool utf8;
+	int cy, x, i, lasty, width = flayer->l_width;
 
 	p = ((struct markdata *)flayer->l_data)->md_window;
 	fore = p;
@@ -93,19 +125,52 @@ static int build_search_line(int y, struct search_line *line)
 	for (line->ey = y; line->ey < lasty && WIN(line->ey)->image[width] != ' '; line->ey++)
 		;
 
-	need = (size_t)(line->ey - line->sy + 1) * width + 1;
+	line->ncells = (line->ey - line->sy + 1) * width;
+	if ((size_t)line->ncells + 1 > line->offsize) {
+		if ((off = realloc(line->off, (line->ncells + 1) * sizeof(int))) == NULL)
+			return -1;
+		line->off = off;
+		line->offsize = line->ncells + 1;
+	}
+
+	/* a cell can hold several characters, so measure before copying */
+	utf8 = p->w_encoding == UTF8;
+	need = 1;
+	for (cy = line->sy; cy <= line->ey; cy++)
+		for (x = 0; x < width; x++)
+			need += cell_text(NULL, WIN(cy), x, utf8);
 	if (need > line->size) {
 		if ((buf = realloc(line->buf, need)) == NULL)
 			return -1;
 		line->buf = buf;
 		line->size = need;
 	}
+
 	line->len = 0;
-	for (cy = line->sy; cy <= line->ey; cy++)
-		for (x = 0; x < width; x++)
-			line->buf[line->len++] = (char)WIN(cy)->image[x];
+	for (i = 0, cy = line->sy; cy <= line->ey; cy++)
+		for (x = 0; x < width; x++, i++) {
+			line->off[i] = line->len;
+			line->len += cell_text(line->buf + line->len, WIN(cy), x, utf8);
+		}
+	line->off[i] = line->len;
 	line->buf[line->len] = '\0';
 	return 0;
+}
+
+/* The cell whose text contains buffer offset o */
+static int cell_at(struct search_line *line, int o)
+{
+	int lo = 0, hi = line->ncells - 1, mid;
+
+	/* the last cell starting at or before o; empty cells start where the next one does */
+	while (lo < hi) {
+		mid = lo + (hi - lo + 1) / 2;
+		if (line->off[mid] <= o)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	return lo;
 }
 
 /*
@@ -147,11 +212,11 @@ static int regex_match(regex_t *regex, const char *buf, int len, int start)
  */
 static void regex_search(struct markdata *markdata, int dir)
 {
-	struct search_line line = { NULL, 0, 0, 0, 0 };
+	struct search_line line = { NULL, 0, 0, NULL, 0, 0, 0, 0 };
 	regex_t *re = &markdata->isregex_buf;
 	int width = flayer->l_width;
 	int lasty = markdata->md_window->w_histheight + flayer->l_height - 1;
-	int y, m, start, limit, found = -1;
+	int y, m, start, limit, cell, found = -1;
 
 	if (dir > 0) {
 		/* first match right of the cursor */
@@ -160,7 +225,7 @@ static void regex_search(struct markdata *markdata, int dir)
 				goto nomem;
 			start = 0;
 			if (y == markdata->cy)
-				start = (y - line.sy) * width + markdata->cx + 1;
+				start = line.off[(y - line.sy) * width + markdata->cx + 1];
 			if ((found = regex_match(re, line.buf, line.len, start)) >= 0)
 				break;
 		}
@@ -171,22 +236,26 @@ static void regex_search(struct markdata *markdata, int dir)
 				goto nomem;
 			limit = line.len;
 			if (y == markdata->cy)
-				limit = (y - line.sy) * width + markdata->cx;
+				limit = line.off[(y - line.sy) * width + markdata->cx];
 			for (start = 0; (m = regex_match(re, line.buf, line.len, start)) >= 0 && m < limit; start = m + 1)
 				found = m;
 			if (found >= 0)
 				break;
 		}
 	}
-	free(line.buf);
 	if (found < 0) {
 		LGotoPos(flayer, markdata->cx, W2D(markdata->cy));
 		LMsg(0, "Pattern not found");
-	} else
-		revto(found % width, line.sy + found / width);
+	} else {
+		cell = cell_at(&line, found);
+		revto(cell % width, line.sy + cell / width);
+	}
+	free(line.buf);
+	free(line.off);
 	return;
 nomem:
 	free(line.buf);
+	free(line.off);
 	LMsg(0, "%s", strnomem);
 }
 

@@ -27,7 +27,9 @@
  * offset of a line. Regex search runs when it's enabled and libc is glibc;
  * its oracle only uses plain anchored regexec() calls on whole lines, so
  * it shares nothing with the line building, offsets or REG_STARTEND and
- * REG_NOTBOL handling either.
+ * REG_NOTBOL handling either. It counts positions in the characters
+ * regexec() sees, while search.c works with bytes, which matters for the
+ * UTF-8 windows searched in both the C and a UTF-8 locale.
  *
  * SEARCH_TEST_SEED and SEARCH_TEST_ROUNDS override the random stress.
  */
@@ -35,6 +37,7 @@
 #include "config.h"
 
 #include <ctype.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -109,14 +112,98 @@ void revto_line(int tx, int ty, int line)
 	revto(tx, ty);
 }
 
+/* Combining sequences live in cells as 0xd800 + index, like in encoding.c */
+static struct {
+	uint32_t c1, c2;
+} combs[256];
+static int ncombs;
+
+static size_t utf8_put(char *p, uint32_t c)
+{
+	if (c < 0x80) {
+		if (p)
+			p[0] = c;
+		return 1;
+	}
+	if (c < 0x800) {
+		if (p) {
+			p[0] = 0xc0 | c >> 6;
+			p[1] = 0x80 | (c & 0x3f);
+		}
+		return 2;
+	}
+	if (c < 0x10000) {
+		if (p) {
+			p[0] = 0xe0 | c >> 12;
+			p[1] = 0x80 | (c >> 6 & 0x3f);
+			p[2] = 0x80 | (c & 0x3f);
+		}
+		return 3;
+	}
+	if (p) {
+		p[0] = 0xf0 | c >> 18;
+		p[1] = 0x80 | (c >> 12 & 0x3f);
+		p[2] = 0x80 | (c >> 6 & 0x3f);
+		p[3] = 0x80 | (c & 0x3f);
+	}
+	return 4;
+}
+
+size_t ToUtf8_comb(char *p, uint32_t c)
+{
+	size_t l;
+
+	if (c >= 0xd800 && c < 0xd800 + (uint32_t)ncombs) {
+		l = ToUtf8_comb(p, combs[c - 0xd800].c1);
+		return l + utf8_put(p ? p + l : NULL, combs[c - 0xd800].c2);
+	}
+	return utf8_put(p, c);
+}
+
+/* Decode the character at s into *c and return its length */
+static int utf8_get(const char *s, uint32_t *c)
+{
+	const unsigned char *u = (const unsigned char *)s;
+
+	if (u[0] < 0x80) {
+		*c = u[0];
+		return 1;
+	}
+	if (u[0] < 0xe0) {
+		*c = (u[0] & 0x1f) << 6 | (u[1] & 0x3f);
+		return 2;
+	}
+	if (u[0] < 0xf0) {
+		*c = (u[0] & 0x0f) << 12 | (u[1] & 0x3f) << 6 | (u[2] & 0x3f);
+		return 3;
+	}
+	*c = (u[0] & 0x07) << 18 | (u[1] & 0x3f) << 12 | (u[2] & 0x3f) << 6 | (u[3] & 0x3f);
+	return 4;
+}
+
+/* Enough of the double width ranges for the characters used here */
+static bool is_wide(uint32_t c)
+{
+	return (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf)
+	    || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff)
+	    || (c >= 0xff00 && c <= 0xff60) || (c >= 0x1f300 && c <= 0x1f64f);
+}
+
+static bool is_combining(uint32_t c)
+{
+	return c >= 0x300 && c <= 0x36f;
+}
+
 /* Screen model: logical lines laid out into rows of the fake window */
 
 struct model {
 	int w, h, hist, histidx, rows;
+	bool utf8;		/* a UTF-8 window */
 	int nlines;
 	int *sy, *ey;		/* rows spanned by each logical line */
-	char **text;		/* each line padded with blanks to whole rows */
-	int *len;
+	uint32_t **cells;	/* each line padded with blanks to whole rows */
+	char **text;		/* the cells as bytes, for literal search */
+	int *len;		/* cells in each line */
 };
 
 static Layer layer;
@@ -143,15 +230,22 @@ static void free_model(void)
 {
 	int i;
 
-	for (i = 0; i < m.hist; i++)
+	for (i = 0; i < m.hist; i++) {
 		free(win.w_hlines[i].image);
-	for (i = 0; i < m.h; i++)
+		free(win.w_hlines[i].font);
+	}
+	for (i = 0; i < m.h; i++) {
 		free(win.w_mlines[i].image);
+		free(win.w_mlines[i].font);
+	}
 	free(win.w_hlines);
 	free(win.w_mlines);
-	for (i = 0; i < m.nlines; i++)
+	for (i = 0; i < m.nlines; i++) {
 		free(m.text[i]);
+		free(m.cells[i]);
+	}
 	free(m.text);
+	free(m.cells);
 	free(m.sy);
 	free(m.ey);
 	free(m.len);
@@ -159,10 +253,16 @@ static void free_model(void)
 	win.w_hlines = win.w_mlines = NULL;
 }
 
-/* Lay the given lines out from the top, cutting off whatever doesn't fit */
-static void load_model(int w, int h, int hist, int histidx, const char **lines, int nlines)
+/*
+ * Lay the given lines out from the top, cutting off whatever doesn't fit.
+ * In a UTF-8 window lines are UTF-8, and like in screen double width
+ * characters take two cells and move to the next row rather than straddle
+ * two, while combining marks join the cell before them.
+ */
+static void load_model(int w, int h, int hist, int histidx, const char **lines, int nlines, bool utf8)
 {
-	int i, y, x, rows, n, cap = nlines + hist + h;
+	int i, y, x, k, last, rows, n, ncells, cap = nlines + hist + h;
+	uint32_t *cells, c;
 
 	free_model();
 	m.w = w;
@@ -170,16 +270,20 @@ static void load_model(int w, int h, int hist, int histidx, const char **lines, 
 	m.hist = hist;
 	m.histidx = hist ? histidx % hist : 0;
 	m.rows = hist + h;
+	m.utf8 = utf8;
 	m.sy = calloc(cap, sizeof(int));
 	m.ey = calloc(cap, sizeof(int));
 	m.len = calloc(cap, sizeof(int));
 	m.text = calloc(cap, sizeof(char *));
+	m.cells = calloc(cap, sizeof(uint32_t *));
+	ncombs = 0;
 
 	memset(&win, 0, sizeof(win));
 	win.w_width = w;
 	win.w_height = h;
 	win.w_histheight = hist;
 	win.w_histidx = m.histidx;
+	win.w_encoding = utf8 ? UTF8 : 0;
 	win.w_hlines = calloc(hist ? hist : 1, sizeof(struct mline));
 	win.w_mlines = calloc(h, sizeof(struct mline));
 	fore = &win;
@@ -189,13 +293,40 @@ static void load_model(int w, int h, int hist, int histidx, const char **lines, 
 		const char *s = i < nlines ? lines[i] : "";
 		int slen = strlen(s);
 
-		rows = slen ? (slen + w - 1) / w : 1;
+		/* no character takes more cells than bytes, plus a row of blanks */
+		cells = malloc((slen + w) * sizeof(uint32_t));
+		ncells = 0;
+		for (k = 0; k < slen; ) {
+			if (!utf8) {
+				cells[ncells++] = (unsigned char)s[k++];
+				continue;
+			}
+			k += utf8_get(s + k, &c);
+			if (is_combining(c) && ncells > 0 && ncombs < (int)SIZEOF(combs)) {
+				last = ncells - 1;
+				if (cells[last] == UCS_HIDDEN)
+					last--;
+				combs[ncombs].c1 = cells[last];
+				combs[ncombs].c2 = c;
+				cells[last] = 0xd800 + ncombs++;
+			} else if (is_wide(c)) {
+				if (ncells % w == w - 1)
+					cells[ncells++] = ' ';
+				cells[ncells++] = c;
+				cells[ncells++] = UCS_HIDDEN;
+			} else
+				cells[ncells++] = c;
+		}
+		rows = ncells ? (ncells + w - 1) / w : 1;
 		if (rows > m.rows - y)
 			rows = m.rows - y;
 		n = rows * w;
+		while (ncells < n)
+			cells[ncells++] = ' ';
+		m.cells[i] = cells;
 		m.text[i] = malloc(n + 1);
-		memset(m.text[i], ' ', n);
-		memcpy(m.text[i], s, slen < n ? slen : n);
+		for (k = 0; k < n; k++)
+			m.text[i][k] = cells[k] < 0x80 ? (char)cells[k] : '?';
 		m.text[i][n] = '\0';
 		m.len[i] = n;
 		m.sy[i] = y;
@@ -204,8 +335,13 @@ static void load_model(int w, int h, int hist, int histidx, const char **lines, 
 			struct mline *ml = WIN(y);
 
 			ml->image = malloc((w + 1) * sizeof(uint32_t));
-			for (x = 0; x < w; x++)
-				ml->image[x] = (unsigned char)m.text[i][(y - m.sy[i]) * w + x];
+			ml->font = calloc(w + 1, sizeof(uint32_t));
+			for (x = 0; x < w; x++) {
+				c = cells[(y - m.sy[i]) * w + x];
+				/* screen stores a code point's high bits in font too */
+				ml->image[x] = c == UCS_HIDDEN ? 0xff : c;
+				ml->font[x] = c == UCS_HIDDEN ? 0xff : utf8 ? c >> 8 : 0;
+			}
 			ml->image[w] = y < m.ey[i] ? 0 : ' ';
 		}
 	}
@@ -368,35 +504,90 @@ static int re_last(const char *pat, bool icase, const char *s, int lo, int hi)
 
 #endif /* REGEX_TESTS */
 
+#ifdef REGEX_TESTS
+/*
+ * Line i as the text a regex sees, with ustart[c] the position where cell c
+ * starts, counted in the characters regexec() works with: code points in a
+ * UTF-8 locale and bytes otherwise.
+ */
+static char *regex_text(int i, int *ustart)
+{
+	bool mb = MB_CUR_MAX > 1;
+	size_t n, size = 1;
+	char *t, *p;
+	int c, u = 0;
+
+	for (c = 0; c < m.len[i]; c++)
+		size += m.utf8 ? ToUtf8_comb(NULL, m.cells[i][c]) : 1;
+	t = p = malloc(size);
+	for (c = 0; c < m.len[i]; c++) {
+		uint32_t v = m.cells[i][c];
+
+		ustart[c] = u;
+		if (!m.utf8) {
+			*p++ = (char)v;
+			u++;
+			continue;
+		}
+		if (v == UCS_HIDDEN)
+			continue;
+		n = ToUtf8_comb(p, v);
+		for (size_t b = 0; b < n; b++)
+			if (!mb || (p[b] & 0xc0) != 0x80)
+				u++;
+		p += n;
+	}
+	ustart[c] = u;
+	*p = '\0';
+	return t;
+}
+#endif
+
+/* The cell of line i where the first (dir > 0) or last match starting in cells [from, to) is */
+static int find(int i, const char *pat, bool icase, int dir, int from, int to)
+{
+	if (from >= to)
+		return -1;
+#ifdef REGEX_TESTS
+	if (md.isregex) {
+		int *ustart = malloc((m.len[i] + 1) * sizeof(int));
+		char *t = regex_text(i, ustart);
+		int lo = ustart[from], hi = ustart[to] - 1, p, c = -1;
+
+		p = dir > 0 ? re_first(pat, icase, t, lo, hi) : re_last(pat, icase, t, lo, hi);
+		/* the cell whose characters include p */
+		if (p >= 0)
+			for (c = from; !(p >= ustart[c] && p < ustart[c + 1]); c++)
+				;
+		free(t);
+		free(ustart);
+		return c;
+	}
+#endif
+	return dir > 0 ? lit_first(pat, icase, m.text[i], from, to - 1) : lit_last(pat, icase, m.text[i], from, to - 1);
+}
+
 /*
  * Where a search from (cx, cy) should land: the first match starting
  * after the cursor, or the last one starting before it, in reading order.
  */
 static bool oracle(const char *pat, bool icase, int dir, int cx, int cy, int *x, int *y)
 {
-	int (*first)(const char *, bool, const char *, int, int) = lit_first;
-	int (*last)(const char *, bool, const char *, int, int) = lit_last;
 	int i = line_of_row(cy);
 	int cur = (cy - m.sy[i]) * m.w + cx;
-	int p = -1;
+	int c;
 
-#ifdef REGEX_TESTS
-	if (md.isregex) {
-		first = re_first;
-		last = re_last;
-	}
-#endif
 	if (dir > 0) {
-		for (p = first(pat, icase, m.text[i], cur + 1, m.len[i] - 1); p < 0 && ++i < m.nlines; )
-			p = first(pat, icase, m.text[i], 0, m.len[i] - 1);
+		for (c = find(i, pat, icase, 1, cur + 1, m.len[i]); c < 0 && ++i < m.nlines; )
+			c = find(i, pat, icase, 1, 0, m.len[i]);
 	} else {
-		for (p = last(pat, icase, m.text[i], 0, cur - 1); p < 0 && --i >= 0; )
-			p = last(pat, icase, m.text[i], 0, m.len[i] - 1);
+		for (c = find(i, pat, icase, -1, 0, cur); c < 0 && --i >= 0; )
+			c = find(i, pat, icase, -1, 0, m.len[i]);
 	}
-	if (p < 0)
+	if (c < 0)
 		return false;
-	*x = p % m.w;
-	*y = m.sy[i] + p / m.w;
+	*x = c % m.w;
+	*y = m.sy[i] + c / m.w;
 	return true;
 }
 
@@ -436,7 +627,8 @@ static void dump(const char *what, int dir, int cx, int cy)
 #endif
 	fprintf(stderr, "\nFAILED: %s\n", what);
 	fprintf(stderr, "rerun with SEARCH_TEST_SEED=%llu SEARCH_TEST_ROUNDS=1\n", (unsigned long long)round_seed);
-	fprintf(stderr, "width %d, height %d, hist %d, histidx %d\n", m.w, m.h, m.hist, m.histidx);
+	fprintf(stderr, "width %d, height %d, hist %d, histidx %d, %s window, locale %s\n", m.w, m.h,
+		m.hist, m.histidx, m.utf8 ? "UTF-8" : "byte", setlocale(LC_CTYPE, NULL));
 	fprintf(stderr, "%s pattern '%s', %s, ignorecase %d, cursor x=%d y=%d\n",
 		mode, cur_pat, dir > 0 ? "forward" : "backward", search_ic, cx, cy);
 	fprintf(stderr, "got: %s x=%d y=%d msg='%s'\n", moved ? "moved" : "stayed", md.cx, md.cy, lastmsg);
@@ -524,7 +716,7 @@ static void random_screen(void)
 		buf[len] = '\0';
 		lines[i] = buf;
 	}
-	load_model(w, h, hist, rnd(1000), lines, nlines);
+	load_model(w, h, hist, rnd(1000), lines, nlines, rnd(2));
 	for (i = 0; i < nlines; i++)
 		free((char *)lines[i]);
 	free(lines);
@@ -543,7 +735,7 @@ static void test_literal(void)
 	};
 
 	search_ic = false;
-	load_model(6, 4, 4, 3, lines, 5);
+	load_model(6, 4, 4, 3, lines, 5, false);
 	/* matches follow wrapped rows, but never run into the next line */
 	expect(1, "efgh", 0, 0, 4, 3);
 	expect(1, "kl", 0, 0, 4, 4);
@@ -587,7 +779,7 @@ static void test_literal(void)
 	expect_repeat(1, 2, 0);
 
 	/* n without any search yet */
-	load_model(6, 4, 4, 3, lines, 5);
+	load_model(6, 4, 4, 3, lines, 5, false);
 	lastmsg[0] = '\0';
 	Search(0);
 	ASSERT(STREQ(lastmsg, "No previous pattern"));
@@ -612,7 +804,7 @@ static void test_literal_long_line(void)
 
 	search_ic = false;
 	/* 1250 rows at width 80 */
-	load_model(80, 24, 1250, 77, lines, 3);
+	load_model(80, 24, 1250, 77, lines, 3, false);
 	expect(1, "STARTfgh", 0, 0, 0, 1);
 	expect(1, "END", 0, 0, 77, 1250);
 	expect(1, "ENDafter", 0, 0, -1, -1);
@@ -678,7 +870,7 @@ static void test_anchors(void)
 	};
 
 	search_ic = false;
-	load_model(10, 4, 3, 1, lines, 4);
+	load_model(10, 4, 3, 1, lines, 4, false);
 	md.isregex = 1;
 	/* "^" only at the start of a line, not of a wrapped row */
 	expect(1, "^foo", 0, 0, 0, 3);
@@ -706,7 +898,7 @@ static void test_wrapping(void)
 	};
 
 	search_ic = false;
-	load_model(5, 3, 5, 2, lines, 3);
+	load_model(5, 3, 5, 2, lines, 3, false);
 	md.isregex = 1;
 	/* matches spanning row boundaries */
 	expect(1, "efghij", 0, 0, 4, 1);
@@ -741,7 +933,7 @@ static void test_long_line(void)
 	use_oracle = false;
 	search_ic = false;
 	/* 1250 rows at width 80, way past the old 768 byte limit */
-	load_model(80, 24, 1250, 77, lines, 3);
+	load_model(80, 24, 1250, 77, lines, 3, false);
 	md.isregex = 1;
 	expect(1, "START.*END", 0, 0, 0, 1);
 	expect(1, "END", 0, 0, 77, 1250);
@@ -778,7 +970,7 @@ static void test_errors(void)
 	const char *lines[] = { "one two", "Three" };
 
 	/* wide enough that only the line buffer reaches the realloc limit */
-	load_model(20000, 2, 0, 0, lines, 2);
+	load_model(20000, 2, 0, 0, lines, 2, false);
 	md.isregex = 1;
 	search_ic = false;
 
@@ -815,6 +1007,10 @@ static void test_errors(void)
 
 static void random_pattern(char *buf, size_t size, int depth, bool anchors_ok);
 
+/* Atoms mixed into random patterns now and then, when set */
+static const char **extra_atoms;
+static int nextra_atoms;
+
 static void random_piece(char *buf, size_t size, int depth, bool anchors_ok)
 {
 	static const char *atoms[] = {
@@ -844,7 +1040,9 @@ static void random_piece(char *buf, size_t size, int depth, bool anchors_ok)
 			random_pattern(buf, size, depth - 1, anchors_ok);
 		}
 		strncat(buf, ")", size - strlen(buf) - 1);
-	} else
+	} else if (nextra_atoms && rnd(3) == 0)
+		strncat(buf, extra_atoms[rnd(nextra_atoms)], size - strlen(buf) - 1);
+	else
 		strncat(buf, atoms[rnd(SIZEOF(atoms))], size - strlen(buf) - 1);
 	strncat(buf, quant, size - strlen(buf) - 1);
 }
@@ -927,6 +1125,138 @@ static void stress_regex_vs_literal(int rounds)
 	}
 }
 
+/* UTF-8 windows, searched in whatever locale is set */
+
+static void test_utf8(void)
+{
+	const char *lines[] = {
+		"ascii: this is a test",
+		"between: this café is a test",	/* the reported bug */
+		"中文 this is wide",		/* two double width characters */
+		"café ok",			/* e and a combining acute share a cell */
+		"x\U0001f600y šÿz",		/* 4 bytes and double width; then U+0161 and U+00FF */
+	};
+	/* the double width character can't start on the last column of a row */
+	const char *edge[] = { "abcde中x" };
+	bool mb = MB_CUR_MAX > 1;
+
+	search_ic = false;
+	load_model(40, 6, 2, 1, lines, 5, true);
+	md.isregex = 1;
+	/* ".*" and "." go across non-ASCII characters, "." is one byte in the C locale */
+	expect(1, "this.*test", 7, 0, 9, 1);
+	expect(-1, "this.*test", 0, 5, 9, 1);
+	expect(1, mb ? "caf. is" : "caf.. is", 0, 0, 14, 1);
+	expect(1, "é is", 0, 0, 17, 1);
+	/* double width characters take two cells */
+	expect(1, "this", 0, 2, 5, 2);
+	expect(1, "文 t", 0, 2, 2, 2);
+	expect(-1, "中", 5, 2, 0, 2);
+	/* from the right half of one, forward is the next one and backward itself */
+	expect(1, ".", 1, 2, 2, 2);
+	expect(-1, ".", 3, 2, 2, 2);
+	/* a combining mark belongs to the cell of its base character */
+	expect(1, "é ok", 0, 3, 3, 3);
+	expect(1, "́", 0, 3, 3, 3);
+	expect(1, "ok", 3, 3, 5, 3);
+	/* 4 byte characters */
+	expect(1, "\U0001f600y", 0, 4, 1, 4);
+	expect(1, "y", 1, 4, 3, 4);
+	/* U+0161 isn't 'a' and U+00FF isn't the right half of a wide character */
+	expect(1, "a", 4, 4, -1, -1);
+	expect(1, "šÿz", 0, 4, 5, 4);
+	expect(1, "ÿ", 0, 4, 6, 4);
+	/* ignorecase folds non-ASCII letters, when the locale knows them */
+	if (mb) {
+		search_ic = true;
+		expect(1, "CAFÉ", 0, 0, 14, 1);
+		search_ic = false;
+	}
+
+	load_model(6, 3, 0, 0, edge, 1, true);
+	md.isregex = 1;
+	expect(1, "e 中x", 0, 0, 4, 0);
+	expect(1, "中x", 0, 0, 0, 1);
+	expect(-1, "e", 2, 1, 4, 0);
+}
+
+static void random_utf8_screen(void)
+{
+	/* kept small: glibc is slow with the oracle's ".{n}" in a UTF-8 locale */
+	static const int widths[] = { 2, 3, 4, 5, 7, 13, 40 };
+	static const char *chars[] = {
+		"a", "b", " ", "-", "A", "e", "é", "É", "ü", "š",
+		"ÿ", "中", "\U0001f600", "́",
+	};
+	const char **lines;
+	char *buf;
+	int w = widths[rnd(SIZEOF(widths))];
+	int h = 1 + rnd(6);
+	int hist = rnd(4) ? rnd(30) : 0;
+	int nlines = 1 + rnd(20), i, j, n;
+
+	lines = calloc(nlines, sizeof(char *));
+	for (i = 0; i < nlines; i++) {
+		n = rnd(4) ? rnd(3 * w + 2) : rnd(6 * w + 2);
+		buf = malloc(4 * n + 1);
+		buf[0] = '\0';
+		for (j = 0; j < n; j++)
+			strcat(buf, chars[rnd(SIZEOF(chars))]);
+		lines[i] = buf;
+	}
+	load_model(w, h, hist, rnd(1000), lines, nlines, true);
+	for (i = 0; i < nlines; i++)
+		free((char *)lines[i]);
+	free(lines);
+}
+
+static void stress_utf8(int rounds, const char *utf8_locale)
+{
+	static const char *atoms[] = {
+		"é", "É", "ü", "š", "ÿ", "中", "\U0001f600",
+		"́", "é", "[éü]", "[^é ]",
+	};
+	char pat[512];
+	int r, k, dir;
+	bool icase;
+
+	extra_atoms = atoms;
+	nextra_atoms = SIZEOF(atoms);
+	for (r = 0; r < rounds; r++) {
+		round_seed = rng_state;
+		setlocale(LC_ALL, rnd(2) ? utf8_locale : "C");
+		random_utf8_screen();
+		md.isregex = 1;
+		for (k = 0; k < 6; k++) {
+			do {
+				pat[0] = '\0';
+				random_pattern(pat, sizeof(pat), 2, true);
+			} while (strlen(pat) > 99);
+			dir = rnd(2) ? 1 : -1;
+			icase = rnd(4) == 0;
+			check(dir, pat, icase, rnd(m.w), rnd(m.rows));
+			for (int t = rnd(4); t > 0; t--)
+				check_repeat(rnd(4) ? dir : -dir, icase);
+		}
+	}
+	nextra_atoms = 0;
+	setlocale(LC_ALL, "C");
+}
+
+/* A UTF-8 locale to test with, or NULL */
+static const char *find_utf8_locale(void)
+{
+	static const char *names[] = { "C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8" };
+	const char *found = NULL;
+	size_t i;
+
+	for (i = 0; i < SIZEOF(names) && !found; i++)
+		if (setlocale(LC_ALL, names[i]) && MB_CUR_MAX > 1)
+			found = names[i];
+	setlocale(LC_ALL, "C");
+	return found;
+}
+
 #endif /* REGEX_TESTS */
 
 int main(void)
@@ -934,6 +1264,9 @@ int main(void)
 	const char *env;
 	uint64_t seed = 0x9e3779b97f4a7c15ULL;
 	int rounds = 500;
+#ifdef REGEX_TESTS
+	const char *utf8_locale;
+#endif
 
 	if ((env = getenv("SEARCH_TEST_SEED")) && *env && strtoull(env, NULL, 0))
 		seed = strtoull(env, NULL, 0);
@@ -955,6 +1288,16 @@ int main(void)
 	stress_regex(rounds);
 	rng_state = seed;
 	stress_regex_vs_literal(rounds);
+
+	test_utf8();
+	if ((utf8_locale = find_utf8_locale())) {
+		setlocale(LC_ALL, utf8_locale);
+		test_utf8();
+		setlocale(LC_ALL, "C");
+		rng_state = seed;
+		stress_utf8(rounds, utf8_locale);
+	} else
+		printf("UTF-8 locale tests skipped, no UTF-8 locale found\n");
 #elif defined(ENABLE_REGEX_SEARCH)
 	printf("regex tests skipped, they need glibc\n");
 #endif
