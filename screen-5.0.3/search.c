@@ -53,96 +53,141 @@ bool search_regex;
 
 static int matchword(char *, int, int, int);
 #ifdef ENABLE_REGEX_SEARCH
-static int build_search_row(int, char *, size_t);
-static int matchword_regex(regex_t *, const char *, int, int, int);
+struct search_line;
+static int build_search_line(int, struct search_line *);
+static int regex_match(regex_t *, const char *, int, int);
+static void regex_search(struct markdata *, int);
 #endif
 static void searchend(char *, size_t, void *);
 static void backsearchend(char *, size_t, void *);
 
 #ifdef ENABLE_REGEX_SEARCH
+/* A logical line: physical rows sy..ey joined by line wraps */
+struct search_line {
+	char	*buf;
+	size_t	 size;	/* allocated size of buf */
+	int	 len;	/* bytes in buf, excluding the terminator */
+	int	 sy, ey;
+};
+
 /*
- * Collect the text of window row y into buf (null-terminated, at most
- * bufsize - 1 byte), continuing to subsequent physical rows while the line
- * wraps (as indicated by the marker cell just past the row's visible width).
- * Returns the number of bytes written, excluding the terminator. Building this
- * once per row lets callers try every candidate start column without re-walking
- * the window image from scratch every time.
+ * Collect the logical line containing window row y into line->buf, growing
+ * it as needed. Every row contributes exactly l_width bytes, so buffer offset
+ * o is row line->sy + o / l_width, column o % l_width.
+ * Returns 0 on success, or -1 if the buffer could not be grown.
  */
-static int build_search_row(int y, char *buf, size_t bufsize)
+static int build_search_line(int y, struct search_line *line)
 {
-	uint32_t *cp, *cpe;
-	int cy, len;
 	Window *p;
+	char *buf;
+	size_t need;
+	int cy, x, lasty, width = flayer->l_width;
 
 	p = ((struct markdata *)flayer->l_data)->md_window;
 	fore = p;
+	lasty = p->w_histheight + flayer->l_height - 1;
 
-	cy = y;
-	cp = WIN(cy)->image;
-	cpe = WIN(cy)->image + flayer->l_width;
-	len = 0;
+	/* the cell just past a row's width is a space unless the row wraps */
+	for (line->sy = y; line->sy > 0 && WIN(line->sy - 1)->image[width] != ' '; line->sy--)
+		;
+	for (line->ey = y; line->ey < lasty && WIN(line->ey)->image[width] != ' '; line->ey++)
+		;
 
-	while (len < (int)bufsize - 1) {
-		buf[len++] = (char)*cp;
-		cp++;
-		if (cp == cpe) {
-			/*
-			 * The cell immediately after a line contains the wrap marker.
-			 * Space chars in the line are part of the search data and must not
-			 * terminate the regex input.
-			 */
-			if (*cp == ' ' || cy >= p->w_histheight + flayer->l_height - 1)
-				break;
-			cy++;
-			cp = WIN(cy)->image;
-			cpe = WIN(cy)->image + flayer->l_width;
-		}
+	need = (size_t)(line->ey - line->sy + 1) * width + 1;
+	if (need > line->size) {
+		if ((buf = realloc(line->buf, need)) == NULL)
+			return -1;
+		line->buf = buf;
+		line->size = need;
 	}
-	buf[len] = '\0';
-	return len;
+	line->len = 0;
+	for (cy = line->sy; cy <= line->ey; cy++)
+		for (x = 0; x < width; x++)
+			line->buf[line->len++] = (char)WIN(cy)->image[x];
+	line->buf[line->len] = '\0';
+	return 0;
 }
 
 /*
- * Search for a regex match within a row already collected by build_search_row().
- * Similar to matchword but uses a compiled regex pattern.
+ * Return the offset of the leftmost match starting at or after start,
+ * or -1 if there's none.
  *
- * Returns the starting column of the leftmost match that the start column is
- * within [sx, ex], or -1 if there's no such match.
- *
- * regexec() already finds the leftmost match anywhere at or after the start of
- * the string handed to it in a single pass, so a single call on buf + sx does
- * the same work as manually probing every candidate start column from sx to ex
- * (which is what this used to do), just without the O(width) redundant regex
- * attempts per row.
- *
- * When sx > 0 the match must not be treated as starting at the beginning of
- * the line, otherwise "^" would match at sx. REG_STARTEND (where available)
- * also keeps the preceding text visible for word boundaries like "\<".
+ * When start > 0 the match must not be treated as starting at the beginning
+ * of the line, otherwise "^" would match at start. REG_STARTEND (where
+ * available) also keeps the preceding text visible for word boundaries
+ * like "\<".
  */
-static int matchword_regex(regex_t *regex, const char *buf, int buflen, int sx, int ex)
+static int regex_match(regex_t *regex, const char *buf, int len, int start)
 {
 	regmatch_t pmatch;
-	int match_col;
-	int eflags = sx > 0 ? REG_NOTBOL : 0;
+	int eflags = start > 0 ? REG_NOTBOL : 0;
+	int m;
 
-	if (sx > ex || sx >= buflen)
+	if (start >= len)
 		return -1;
-	if (ex >= buflen)
-		ex = buflen - 1;
 #ifdef REG_STARTEND
-	pmatch.rm_so = sx;
-	pmatch.rm_eo = buflen;
+	pmatch.rm_so = start;
+	pmatch.rm_eo = len;
 	if (regexec(regex, buf, 1, &pmatch, eflags | REG_STARTEND) != 0)
 		return -1;
-	match_col = (int)pmatch.rm_so;
+	m = (int)pmatch.rm_so;
 #else
-	if (regexec(regex, buf + sx, 1, &pmatch, eflags) != 0)
+	if (regexec(regex, buf + start, 1, &pmatch, eflags) != 0)
 		return -1;
-	match_col = sx + (int)pmatch.rm_so;
+	m = start + (int)pmatch.rm_so;
 #endif
-	if (match_col > ex)
-		return -1;
-	return match_col;
+	/* an empty match at the very end ("$") has no cell to move to */
+	return m < len ? m : -1;
+}
+
+/*
+ * Regex counterpart of searchend() and backsearchend(). Each logical line is
+ * collected and matched once, so long wrapped lines don't get rescanned for
+ * every row they span.
+ */
+static void regex_search(struct markdata *markdata, int dir)
+{
+	struct search_line line = { NULL, 0, 0, 0, 0 };
+	regex_t *re = &markdata->isregex_buf;
+	int width = flayer->l_width;
+	int lasty = markdata->md_window->w_histheight + flayer->l_height - 1;
+	int y, m, start, limit, found = -1;
+
+	if (dir > 0) {
+		/* first match right of the cursor */
+		for (y = markdata->cy; y <= lasty; y = line.ey + 1) {
+			if (build_search_line(y, &line) < 0)
+				goto nomem;
+			start = 0;
+			if (y == markdata->cy)
+				start = (y - line.sy) * width + markdata->cx + 1;
+			if ((found = regex_match(re, line.buf, line.len, start)) >= 0)
+				break;
+		}
+	} else {
+		/* last match left of the cursor */
+		for (y = markdata->cy; y >= 0; y = line.sy - 1) {
+			if (build_search_line(y, &line) < 0)
+				goto nomem;
+			limit = line.len;
+			if (y == markdata->cy)
+				limit = (y - line.sy) * width + markdata->cx;
+			for (start = 0; (m = regex_match(re, line.buf, line.len, start)) >= 0 && m < limit; start = m + 1)
+				found = m;
+			if (found >= 0)
+				break;
+		}
+	}
+	free(line.buf);
+	if (found < 0) {
+		LGotoPos(flayer, markdata->cx, W2D(markdata->cy));
+		LMsg(0, "Pattern not found");
+	} else
+		revto(found % width, line.sy + found / width);
+	return;
+nomem:
+	free(line.buf);
+	LMsg(0, "%s", strnomem);
 }
 
 /*
@@ -209,21 +254,16 @@ static void searchend(char *buf, size_t len, void *data)
 	 * entered) so that changes to the "ignorecase" setting are honored
 	 * even on repeat searches (n/N) that reuse the current pattern.
 	 */
-	if (markdata->isregex && compile_search_regex(markdata) != 0)
+	if (markdata->isregex) {
+		if (compile_search_regex(markdata) == 0)
+			regex_search(markdata, 1);
 		return;
+	}
 #endif
 	sx = markdata->cx + 1;
 	ex = flayer->l_width - 1;
 	for (y = markdata->cy; y < p->w_histheight + flayer->l_height; y++, sx = 0) {
-#ifdef ENABLE_REGEX_SEARCH
-		if (markdata->isregex && markdata->isregex_valid) {
-			char rowbuf[MAXSTR];
-			int rowlen = build_search_row(y, rowbuf, sizeof(rowbuf));
-			x = matchword_regex(&markdata->isregex_buf, rowbuf, rowlen, sx, ex);
-		} else
-#endif
-			x = matchword(markdata->isstr, y, sx, ex);
-		if (x >= 0)
+		if ((x = matchword(markdata->isstr, y, sx, ex)) >= 0)
 			break;
 	}
 	if (y >= p->w_histheight + flayer->l_height) {
@@ -250,24 +290,17 @@ static void backsearchend(char *buf, size_t len, void *data)
 	 * entered) so that changes to the "ignorecase" setting are honored
 	 * even on repeat searches (n/N) that reuse the current pattern.
 	 */
-	if (markdata->isregex && compile_search_regex(markdata) != 0)
+	if (markdata->isregex) {
+		if (compile_search_regex(markdata) == 0)
+			regex_search(markdata, -1);
 		return;
+	}
 #endif
 	ex = markdata->cx - 1;
 	for (y = markdata->cy; y >= 0; y--, ex = flayer->l_width - 1) {
 		sx = 0;
-#ifdef ENABLE_REGEX_SEARCH
-		if (markdata->isregex && markdata->isregex_valid) {
-			char rowbuf[MAXSTR];
-			int rowlen = build_search_row(y, rowbuf, sizeof(rowbuf));
-			while ((sx = matchword_regex(&markdata->isregex_buf, rowbuf, rowlen, sx, ex)) >= 0)
-				x = sx++;
-		} else
-#endif
-		{
-			while ((sx = matchword(markdata->isstr, y, sx, ex)) >= 0)
-				x = sx++;
-		}
+		while ((sx = matchword(markdata->isstr, y, sx, ex)) >= 0)
+			x = sx++;
 		if (x >= 0)
 			break;
 	}
