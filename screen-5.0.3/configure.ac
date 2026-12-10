@@ -88,7 +88,6 @@ AC_SEARCH_LIBS([socket], [network], [], [
 	AC_MSG_ERROR([unable to find socket() function])
 ])
 
-
 dnl
 AC_CHECK_HEADERS(langinfo.h)
 

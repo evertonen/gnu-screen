@@ -114,19 +114,32 @@ static int build_search_row(int y, char *buf, size_t bufsize)
  * the same work as manually probing every candidate start column from sx to ex
  * (which is what this used to do), just without the O(width) redundant regex
  * attempts per row.
+ *
+ * When sx > 0 the match must not be treated as starting at the beginning of
+ * the line, otherwise "^" would match at sx. REG_STARTEND (where available)
+ * also keeps the preceding text visible for word boundaries like "\<".
  */
 static int matchword_regex(regex_t *regex, const char *buf, int buflen, int sx, int ex)
 {
 	regmatch_t pmatch;
 	int match_col;
+	int eflags = sx > 0 ? REG_NOTBOL : 0;
 
 	if (sx > ex || sx >= buflen)
 		return -1;
 	if (ex >= buflen)
 		ex = buflen - 1;
-	if (regexec(regex, buf + sx, 1, &pmatch, 0) != 0)
+#ifdef REG_STARTEND
+	pmatch.rm_so = sx;
+	pmatch.rm_eo = buflen;
+	if (regexec(regex, buf, 1, &pmatch, eflags | REG_STARTEND) != 0)
+		return -1;
+	match_col = (int)pmatch.rm_so;
+#else
+	if (regexec(regex, buf + sx, 1, &pmatch, eflags) != 0)
 		return -1;
 	match_col = sx + (int)pmatch.rm_so;
+#endif
 	if (match_col > ex)
 		return -1;
 	return match_col;
