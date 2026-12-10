@@ -53,6 +53,9 @@ Modifications
 ### Regex search in copy mode
 Pressing `R` toggles between regex and literal string (original) search modes.
 
+It applies to the vi-like searches `/` and `?` (and `n`/`N` to repeat them),
+not to the emacs-like incremental searches `C-s` and `C-r`, which stay literal.
+
 If `ignorecase` is on, the regex search is case insensitive as well.
 
 `regexsearch on` may be added to the configuration file to be the default search mode.
@@ -61,8 +64,10 @@ If `ignorecase` is on, the regex search is case insensitive as well.
 I know it's possible to dump the scrollback history to a file and use a separate program,
 but having the feature built in and available right away is more convenient.
 
-#### TODOs
-- Add tests to be run upon `make check`
+#### Tests
+`make check` runs `tests/test-search`, which covers both the literal and the regex searches.
+The tests need glibc (upstream's tests already do), but the feature itself also works with musl,
+where GNU extensions like `\<` and `\b` aren't available.
 
 
 Building and installing
