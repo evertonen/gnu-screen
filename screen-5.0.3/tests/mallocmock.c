@@ -34,6 +34,9 @@ size_t _mallocmock_realloc_size = 0;
 /* Cause calls to return NULL */
 bool _mallocmock_fail = false;
 
+/* When nonzero, realloc requests of at least this many bytes return NULL */
+size_t _mallocmock_realloc_fail_min = 0;
+
 
 #ifdef _GNU_SOURCE
 /* glibc declares this as a weak symbol, so we can override it */
@@ -48,7 +51,7 @@ void *malloc(size_t size)
 
 void *realloc(void *ptr, size_t size)
 {
-	if (_mallocmock_fail)
+	if (_mallocmock_fail || (_mallocmock_realloc_fail_min && size >= _mallocmock_realloc_fail_min))
 		return NULL;
 
 	_mallocmock_realloc_size += size;

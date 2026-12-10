@@ -81,6 +81,7 @@ extern const long double randoml[1000];
 	extern size_t _mallocmock_malloc_size;
 	extern size_t _mallocmock_realloc_size;
 	extern bool   _mallocmock_fail;
+	extern size_t _mallocmock_realloc_fail_min;
 	void mallocmock_reset();
 
 	#define ASSERT_ALLOC(type, cmp, x) \
